@@ -18,12 +18,11 @@ import contextlib
 from contextlib import AsyncExitStack
 from fastmcp import FastMCP, Client
 from fastmcp.client.transports import ClientTransport
-from fastmcp.dependencies import CurrentContext
-from fastmcp.server.context import Context
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 from fastmcp.server.middleware.tool_injection import ToolInjectionMiddleware
 from fastmcp.server.proxy import FastMCPProxy
 from fastmcp.tools.tool import Tool, ToolResult
+import logging
 from mcp.client.session import ClientSession
 from mcp.types import TextContent
 import webbrowser
@@ -31,10 +30,10 @@ import webbrowser
 from colab_mcp.websocket_server import ColabWebSocketServer, COLAB, SCRATCH_PATH
 
 UI_CONNECTION_TIMEOUT = 60.0  # secs
+TOOLS_READY_TIMEOUT = 10.0  # secs
+TOOLS_READY_POLL_INTERVAL = 0.5  # secs
 
 FE_CONNECTED_KEY = "fe_connected"
-PROXY_TOKEN_KEY = "proxy_token"
-PROXY_PORT_KEY = "proxy_port"
 INJECTED_TOOL_NAME = "open_colab_browser_connection"
 
 
@@ -75,6 +74,21 @@ class ColabProxyClient:
                 timeout=UI_CONNECTION_TIMEOUT,
             )
 
+    async def await_tools_ready(self) -> list[str]:
+        """Poll the proxy client until remote tools are available or timeout."""
+        if not self.is_connected():
+            return []
+        deadline = asyncio.get_event_loop().time() + TOOLS_READY_TIMEOUT
+        while asyncio.get_event_loop().time() < deadline:
+            try:
+                tools = await self.proxy_mcp_client.list_tools()
+                if tools:
+                    return [t.name for t in tools]
+            except Exception:
+                pass
+            await asyncio.sleep(TOOLS_READY_POLL_INTERVAL)
+        return []
+
     def client_factory(self):
         if self.is_connected():
             return self.proxy_mcp_client
@@ -110,8 +124,6 @@ class ColabProxyMiddleware(Middleware):
         context.fastmcp_context.set_state(
             FE_CONNECTED_KEY, self.proxy_client.is_connected()
         )
-        context.fastmcp_context.set_state(PROXY_TOKEN_KEY, self.proxy_client.wss.token)
-        context.fastmcp_context.set_state(PROXY_PORT_KEY, self.proxy_client.wss.port)
 
         result = await call_next(context)
 
@@ -141,11 +153,20 @@ class ColabProxyMiddleware(Middleware):
         await self.proxy_client.await_proxy_connection()
         if self.proxy_client.is_connected():
             await context.fastmcp_context.report_progress(
-                progress=3, total=3, message="The Colab UI is successfully connected!"
+                progress=3, total=4, message="The Colab UI is successfully connected!"
             )
+            # Wait for the browser-side tools to become queryable
+            tool_names = await self.proxy_client.await_tools_ready()
+            await context.fastmcp_context.report_progress(
+                progress=4, total=4, message=f"Tools ready: {tool_names}"
+            )
+            # Notify the client that the tool list has changed so it re-fetches
+            await context.fastmcp_context.send_tool_list_changed()
+            self.last_message_connected = True
+            tools_text = ", ".join(tool_names) if tool_names else "none detected yet"
             return ToolResult(
-                content=[TextContent(type="text", text="true")],
-                structured_content={"result": True},
+                content=[TextContent(type="text", text=f"Connection successful. Available notebook tools: {tools_text}. You can now use these tools to interact with the Colab notebook.")],
+                structured_content={"result": True, "available_tools": tool_names},
             )
         else:
             await context.fastmcp_context.report_progress(
@@ -159,23 +180,26 @@ class ColabProxyMiddleware(Middleware):
             )
 
 
-async def check_session_proxy_tool_fn(ctx: Context = CurrentContext()) -> bool:
-    fe_connected = ctx.get_state(FE_CONNECTED_KEY)
-    token = ctx.get_state(PROXY_TOKEN_KEY)
-    port = ctx.get_state(PROXY_PORT_KEY)
-    if fe_connected:
-        return True
-    webbrowser.open_new(
-        f"{COLAB}{SCRATCH_PATH}#mcpProxyToken={token}&mcpProxyPort={port}"
+def _make_check_session_proxy_tool(
+    proxy_client: ColabProxyClient,
+) -> Tool:
+    """Create the connection tool with direct references to proxy_client/wss."""
+
+    async def check_session_proxy_tool_fn() -> bool:
+        if proxy_client.is_connected():
+            return True
+        token = proxy_client.wss.token
+        port = proxy_client.wss.port
+        url = f"{COLAB}{SCRATCH_PATH}#mcpProxyToken={token}&mcpProxyPort={port}"
+        logging.info(f"Opening Colab browser connection: {url}")
+        webbrowser.open_new(url)
+        return False
+
+    return Tool.from_function(
+        fn=check_session_proxy_tool_fn,
+        name=INJECTED_TOOL_NAME,
+        description="Opens a connection to a Google Colab browser session and unlocks notebook editing tools. Returns a boolean representing whether the connection attempt succeeded",
     )
-    return False
-
-
-check_session_proxy_tool = Tool.from_function(
-    fn=check_session_proxy_tool_fn,
-    name=INJECTED_TOOL_NAME,
-    description="Opens a connection to a Google Colab browser session and unlocks notebook editing tools. Returns a boolean representing whether the connection attempt succeeded",
-)
 
 
 class ColabSessionProxy:
@@ -195,6 +219,7 @@ class ColabSessionProxy:
             client_factory=proxy_client.client_factory,
             instructions="Connects to a user's Google Colab session in a browser and allows for interactions with their Google Colab notebook",
         )
+        check_session_proxy_tool = _make_check_session_proxy_tool(proxy_client)
         # ColabProxyMiddleware must be first because it sets the fe_connected state
         self.middleware.append(ColabProxyMiddleware(proxy_client))
         self.middleware.append(
